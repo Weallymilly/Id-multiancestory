@@ -236,6 +236,7 @@ data/1kg/download.log
 #Processed intermediate files
 data/processed/
 data/raw/
+data/gwas/
 
 #Resuts
 results/
