@@ -4,13 +4,47 @@ import pytest
 
 from src.align_sumstats import (
     SUMSTAT_COLUMNS,
+    align_sumstats_to_panel,
+    build_shared_panel_table,
     classify_allele_orientation,
+    intersect_harmonized_ancestries,
     is_palindromic_snv,
     load_lifted_positions,
     load_sumstats,
     reverse_complement,
+    subset_ld_matrix,
     write_liftover_bed,
 )
+
+
+def make_panel():
+    return pd.DataFrame(
+        {
+            "ld_idx": [0, 1, 2, 3],
+            "POS_b38": [100, 200, 300, 400],
+            "idx_eas": [10, 11, 12, 13],
+            "idx_eur": [20, 21, 22, 23],
+            "panel_ref": ["A", "C", "A", "A"],
+            "panel_alt": ["G", "T", "T", "C"],
+            "panel_af_eas": [0.2, 0.3, 0.4, 0.5],
+            "panel_af_eur": [0.25, 0.35, 0.45, 0.55],
+        }
+    )
+
+
+def make_lifted_sumstats(rows):
+    columns = [
+        "row_id",
+        "POS_b38",
+        "REF",
+        "ALT",
+        "N",
+        "POOLED_ALT_AF",
+        "EFFECT_SIZE",
+        "SE",
+        "z",
+    ]
+    return pd.DataFrame(rows, columns=columns)
 
 
 def write_toy_sumstats(path):
@@ -132,3 +166,117 @@ def test_classify_allele_orientation(
         classify_allele_orientation(gwas_ref, gwas_alt, panel_ref, panel_alt)
         == expected
     )
+
+
+def test_build_shared_panel_table_drops_discordant_alleles_and_preserves_ld_idx():
+    result = build_shared_panel_table(
+        shared_ids=np.array([100, 200, 300]),
+        idx_eas=np.array([0, 1, 2]),
+        idx_eur=np.array([1, 2, 0]),
+        eas_ref=np.array(["A", "C", "G"]),
+        eas_alt=np.array(["G", "T", "A"]),
+        eas_af=np.array([0.1, 0.2, 0.3]),
+        eur_ref=np.array(["G", "A", "C"]),
+        eur_alt=np.array(["A", "G", "G"]),
+        eur_af=np.array([0.3, 0.1, 0.2]),
+    )
+
+    assert result["POS_b38"].tolist() == [100, 300]
+    assert result["ld_idx"].tolist() == [0, 2]
+    assert result["idx_eur"].tolist() == [1, 0]
+
+
+def test_align_sumstats_to_panel_transforms_exact_and_swapped_rows():
+    sumstats = make_lifted_sumstats(
+        [
+            [0, 100, "A", "G", 1000, 0.2, 0.3, 0.1, 3.0],
+            [1, 200, "T", "C", 900, 0.8, -0.4, 0.2, -2.0],
+        ]
+    )
+
+    result = align_sumstats_to_panel(make_panel(), sumstats)
+
+    assert result["orientation"].tolist() == ["exact", "swapped"]
+    np.testing.assert_allclose(result["beta_aligned"], [0.3, 0.4])
+    np.testing.assert_allclose(result["z_aligned"], [3.0, 2.0])
+    np.testing.assert_allclose(result["af_aligned"], [0.2, 0.2])
+    np.testing.assert_allclose(result["SE"], [0.1, 0.2])
+    assert result["N"].tolist() == [1000, 900]
+
+
+def test_align_sumstats_to_panel_drops_palindromic_and_mismatch_rows():
+    sumstats = make_lifted_sumstats(
+        [
+            [0, 300, "A", "T", 1000, 0.2, 0.3, 0.1, 3.0],
+            [1, 400, "A", "G", 1000, 0.2, 0.3, 0.1, 3.0],
+        ]
+    )
+
+    result = align_sumstats_to_panel(make_panel(), sumstats)
+
+    assert result.empty
+
+
+def test_align_sumstats_to_panel_rejects_duplicate_usable_rows():
+    sumstats = make_lifted_sumstats(
+        [
+            [0, 100, "A", "G", 1000, 0.2, 0.3, 0.1, 3.0],
+            [1, 100, "G", "A", 1000, 0.8, -0.3, 0.1, -3.0],
+        ]
+    )
+
+    with pytest.raises(ValueError, match="Multiple usable GWAS rows"):
+        align_sumstats_to_panel(make_panel(), sumstats)
+
+
+def test_intersect_harmonized_ancestries_keeps_shared_ld_order():
+    eas_sumstats = make_lifted_sumstats(
+        [
+            [0, 200, "C", "T", 1000, 0.3, 0.2, 0.1, 2.0],
+            [1, 100, "A", "G", 1000, 0.2, 0.3, 0.1, 3.0],
+        ]
+    )
+    eur_sumstats = make_lifted_sumstats(
+        [
+            [0, 300, "A", "G", 2000, 0.4, 0.1, 0.1, 1.0],
+            [1, 200, "T", "C", 2000, 0.7, -0.2, 0.1, -2.0],
+        ]
+    )
+    eas = align_sumstats_to_panel(make_panel(), eas_sumstats)
+    eur = align_sumstats_to_panel(make_panel(), eur_sumstats)
+
+    result = intersect_harmonized_ancestries(eas, eur)
+
+    assert result["POS_b38"].tolist() == [200]
+    assert result["ld_idx"].tolist() == [1]
+    np.testing.assert_allclose(result["z_eas"], [2.0])
+    np.testing.assert_allclose(result["z_eur"], [2.0])
+
+
+def test_subset_ld_matrix_uses_requested_order_and_preserves_signed_ld():
+    ld = np.array(
+        [
+            [1.0, 0.2, -0.4],
+            [0.2, 1.0, 0.7],
+            [-0.4, 0.7, 1.0],
+        ]
+    )
+
+    result = subset_ld_matrix(ld, np.array([2, 0]))
+
+    np.testing.assert_allclose(result, [[1.0, -0.4], [-0.4, 1.0]])
+
+
+@pytest.mark.parametrize(
+    ("ld", "idx", "message"),
+    [
+        (np.ones((2, 3)), np.array([0, 1]), "square"),
+        (np.eye(2), np.array([0, 0]), "unique"),
+        (np.eye(2), np.array([0, 2]), "out-of-bounds"),
+        (np.array([[1.0, 0.2], [0.1, 1.0]]), np.array([0, 1]), "symmetric"),
+        (np.array([[0.9, 0.0], [0.0, 1.0]]), np.array([0, 1]), "diagonal"),
+    ],
+)
+def test_subset_ld_matrix_rejects_invalid_inputs(ld, idx, message):
+    with pytest.raises(ValueError, match=message):
+        subset_ld_matrix(ld, idx)

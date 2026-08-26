@@ -181,8 +181,7 @@ def classify_allele_orientation(
     panel_ref: str,
     panel_alt: str,
 ) -> str:
-    """Classifying the strand as exact, swapped, strand_exact, 
-    strand_swapped, palindromic, mismatch"""
+    """Classify a GWAS allele pair relative to a reference-panel pair."""
 
     gwas_pair = {gwas_ref, gwas_alt}
     panel_pair = {panel_ref, panel_alt}
@@ -205,3 +204,270 @@ def classify_allele_orientation(
         return "strand_swapped"
 
     return "mismatch"
+
+
+def build_shared_panel_table(
+    shared_ids: np.ndarray,
+    idx_eas: np.ndarray,
+    idx_eur: np.ndarray,
+    eas_ref: np.ndarray,
+    eas_alt: np.ndarray,
+    eas_af: np.ndarray,
+    eur_ref: np.ndarray,
+    eur_alt: np.ndarray,
+    eur_af: np.ndarray,
+) -> pd.DataFrame:
+    """Construct an ordered, allele-concordant shared-panel table.
+
+    ``ld_idx`` records each variant's row and column in the existing shared
+    LD matrices. Sites whose EAS and EUR panel REF/ALT alleles disagree are
+    removed, while the original LD indices are preserved for later
+    subsetting.
+    """
+    shared_ids = np.asarray(shared_ids)
+    idx_eas = np.asarray(idx_eas)
+    idx_eur = np.asarray(idx_eur)
+
+    if shared_ids.ndim != 1 or idx_eas.ndim != 1 or idx_eur.ndim != 1:
+        raise ValueError("shared_ids, idx_eas, and idx_eur must be one-dimensional")
+    if not (len(shared_ids) == len(idx_eas) == len(idx_eur)):
+        raise ValueError("shared_ids, idx_eas, and idx_eur must have equal lengths")
+    if len(np.unique(shared_ids)) != len(shared_ids):
+        raise ValueError("shared panel positions must be unique")
+    if len(np.unique(idx_eas)) != len(idx_eas) or len(np.unique(idx_eur)) != len(idx_eur):
+        raise ValueError("shared-panel source indices must be unique")
+
+    eas_ref = np.asarray(eas_ref)
+    eas_alt = np.asarray(eas_alt)
+    eas_af = np.asarray(eas_af)
+    eur_ref = np.asarray(eur_ref)
+    eur_alt = np.asarray(eur_alt)
+    eur_af = np.asarray(eur_af)
+
+    if np.any(idx_eas < 0) or np.any(idx_eas >= len(eas_ref)):
+        raise ValueError("idx_eas contains an out-of-bounds panel index")
+    if np.any(idx_eur < 0) or np.any(idx_eur >= len(eur_ref)):
+        raise ValueError("idx_eur contains an out-of-bounds panel index")
+    if not (len(eas_ref) == len(eas_alt) == len(eas_af)):
+        raise ValueError("EAS panel arrays must have equal lengths")
+    if not (len(eur_ref) == len(eur_alt) == len(eur_af)):
+        raise ValueError("EUR panel arrays must have equal lengths")
+
+    panel = pd.DataFrame(
+        {
+            "ld_idx": np.arange(len(shared_ids), dtype=np.int64),
+            "POS_b38": shared_ids.astype(np.int64),
+            "idx_eas": idx_eas.astype(np.int64),
+            "idx_eur": idx_eur.astype(np.int64),
+            "panel_ref": np.char.upper(eas_ref[idx_eas].astype(str)),
+            "panel_alt": np.char.upper(eas_alt[idx_eas].astype(str)),
+            "panel_af_eas": eas_af[idx_eas].astype(float),
+            "panel_af_eur": eur_af[idx_eur].astype(float),
+            "eur_ref": np.char.upper(eur_ref[idx_eur].astype(str)),
+            "eur_alt": np.char.upper(eur_alt[idx_eur].astype(str)),
+        }
+    )
+
+    allele_concordant = panel["panel_ref"].eq(panel["eur_ref"]) & panel[
+        "panel_alt"
+    ].eq(panel["eur_alt"])
+    return (
+        panel.loc[allele_concordant]
+        .drop(columns=["eur_ref", "eur_alt"])
+        .reset_index(drop=True)
+    )
+
+
+def align_sumstats_to_panel(
+    panel: pd.DataFrame,
+    lifted_sumstats: pd.DataFrame,
+) -> pd.DataFrame:
+    """Align one ancestry's lifted GWAS effects to the panel ALT allele.
+
+    Rows are matched by GRCh38 position. Only exact and swapped orientations
+    are retained. Swapped effects are sign-flipped and their ALT frequencies
+    are converted to the panel ALT frequency. At most one usable GWAS record
+    may remain for each panel position.
+    """
+    panel_required = {
+        "ld_idx",
+        "POS_b38",
+        "idx_eas",
+        "idx_eur",
+        "panel_ref",
+        "panel_alt",
+        "panel_af_eas",
+        "panel_af_eur",
+    }
+    sumstat_required = {
+        "row_id",
+        "POS_b38",
+        "REF",
+        "ALT",
+        "N",
+        "POOLED_ALT_AF",
+        "EFFECT_SIZE",
+        "SE",
+        "z",
+    }
+    missing_panel = panel_required.difference(panel.columns)
+    missing_sumstats = sumstat_required.difference(lifted_sumstats.columns)
+    if missing_panel:
+        raise ValueError(f"Panel is missing required columns: {sorted(missing_panel)}")
+    if missing_sumstats:
+        raise ValueError(
+            f"Summary statistics are missing required columns: {sorted(missing_sumstats)}"
+        )
+    if not panel["POS_b38"].is_unique:
+        raise ValueError("Panel POS_b38 values must be unique")
+
+    matches = panel.merge(
+        lifted_sumstats,
+        on="POS_b38",
+        how="inner",
+        validate="one_to_many",
+    )
+    matches["orientation"] = [
+        classify_allele_orientation(gwas_ref, gwas_alt, panel_ref, panel_alt)
+        for gwas_ref, gwas_alt, panel_ref, panel_alt in zip(
+            matches["REF"],
+            matches["ALT"],
+            matches["panel_ref"],
+            matches["panel_alt"],
+        )
+    ]
+
+    aligned = matches.loc[matches["orientation"].isin(["exact", "swapped"])].copy()
+    aligned["beta_aligned"] = aligned["EFFECT_SIZE"].astype(float)
+    aligned["z_aligned"] = aligned["z"].astype(float)
+    aligned["af_aligned"] = aligned["POOLED_ALT_AF"].astype(float)
+
+    swapped = aligned["orientation"].eq("swapped")
+    aligned.loc[swapped, "beta_aligned"] *= -1
+    aligned.loc[swapped, "z_aligned"] *= -1
+    aligned.loc[swapped, "af_aligned"] = 1 - aligned.loc[swapped, "af_aligned"]
+
+    duplicated = aligned["POS_b38"].duplicated(keep=False)
+    if duplicated.any():
+        positions = sorted(aligned.loc[duplicated, "POS_b38"].unique())
+        raise ValueError(
+            "Multiple usable GWAS rows remain for panel positions: "
+            f"{positions[:5]}"
+        )
+    if not np.isfinite(aligned["z_aligned"]).all():
+        raise ValueError("Aligned z-scores must be finite")
+    if not aligned["af_aligned"].between(0, 1, inclusive="both").all():
+        raise ValueError("Aligned allele frequencies must lie between zero and one")
+    if not aligned["N"].gt(0).all():
+        raise ValueError("GWAS sample sizes must be positive")
+
+    return aligned.sort_values("ld_idx").reset_index(drop=True)
+
+
+def intersect_harmonized_ancestries(
+    eas: pd.DataFrame,
+    eur: pd.DataFrame,
+) -> pd.DataFrame:
+    """Create one ordered cross-ancestry harmonized input table.
+
+    Only panel positions with a usable result in both ancestries are kept.
+    Shared panel metadata remains unsuffixed and ancestry-specific GWAS
+    values receive ``_eas`` and ``_eur`` suffixes.
+    """
+    shared_columns = [
+        "ld_idx",
+        "POS_b38",
+        "idx_eas",
+        "idx_eur",
+        "panel_ref",
+        "panel_alt",
+        "panel_af_eas",
+        "panel_af_eur",
+    ]
+    ancestry_columns = [
+        "row_id",
+        "orientation",
+        "beta_aligned",
+        "z_aligned",
+        "af_aligned",
+        "SE",
+        "N",
+    ]
+    required = set(shared_columns + ancestry_columns)
+    for name, frame in (("EAS", eas), ("EUR", eur)):
+        missing = required.difference(frame.columns)
+        if missing:
+            raise ValueError(f"{name} alignment is missing columns: {sorted(missing)}")
+        if not frame["POS_b38"].is_unique:
+            raise ValueError(f"{name} aligned positions must be unique")
+
+    def ancestry_view(frame: pd.DataFrame, suffix: str) -> pd.DataFrame:
+        rename = {
+            "row_id": f"row_id_{suffix}",
+            "orientation": f"orientation_{suffix}",
+            "beta_aligned": f"beta_{suffix}",
+            "z_aligned": f"z_{suffix}",
+            "af_aligned": f"gwas_af_{suffix}",
+            "SE": f"se_{suffix}",
+            "N": f"n_{suffix}",
+        }
+        return frame[shared_columns + ancestry_columns].rename(columns=rename)
+
+    result = ancestry_view(eas, "eas").merge(
+        ancestry_view(eur, "eur"),
+        on=shared_columns,
+        how="inner",
+        validate="one_to_one",
+    )
+    result = result.sort_values("ld_idx").reset_index(drop=True)
+
+    if not result["ld_idx"].is_unique or not result["POS_b38"].is_unique:
+        raise ValueError("Harmonized panel indices and positions must be unique")
+    numeric = ["z_eas", "z_eur", "beta_eas", "beta_eur", "se_eas", "se_eur"]
+    if not np.isfinite(result[numeric].to_numpy()).all():
+        raise ValueError("Harmonized effects and standard errors must be finite")
+    frequencies = result[["gwas_af_eas", "gwas_af_eur"]]
+    if not frequencies.ge(0).all().all() or not frequencies.le(1).all().all():
+        raise ValueError("Harmonized allele frequencies must lie between zero and one")
+
+    return result
+
+
+def subset_ld_matrix(
+    ld_matrix: np.ndarray,
+    ld_idx: np.ndarray,
+    *,
+    atol: float = 1e-5,
+) -> np.ndarray:
+    """Subset and validate a signed LD matrix in canonical variant order.
+
+    ``ld_idx`` gives the desired row and column order in the original LD
+    matrix. The returned matrix must be finite, symmetric, approximately
+    unit-diagonal, and bounded by the valid correlation range within
+    floating-point tolerance.
+    """
+    ld_matrix = np.asarray(ld_matrix)
+    ld_idx = np.asarray(ld_idx)
+
+    if ld_matrix.ndim != 2 or ld_matrix.shape[0] != ld_matrix.shape[1]:
+        raise ValueError("LD matrix must be square")
+    if ld_idx.ndim != 1:
+        raise ValueError("ld_idx must be one-dimensional")
+    if ld_idx.dtype.kind not in "iu":
+        raise ValueError("ld_idx must contain integer indices")
+    if len(np.unique(ld_idx)) != len(ld_idx):
+        raise ValueError("ld_idx values must be unique")
+    if np.any(ld_idx < 0) or np.any(ld_idx >= ld_matrix.shape[0]):
+        raise ValueError("ld_idx contains an out-of-bounds matrix index")
+
+    subset = ld_matrix[np.ix_(ld_idx, ld_idx)].copy()
+    if not np.isfinite(subset).all():
+        raise ValueError("LD matrix must contain only finite values")
+    if not np.allclose(subset, subset.T, rtol=0, atol=atol):
+        raise ValueError("LD matrix must be symmetric")
+    if not np.allclose(np.diag(subset), 1, rtol=0, atol=atol):
+        raise ValueError("LD matrix diagonal must be approximately one")
+    if np.any(np.abs(subset) > 1 + atol):
+        raise ValueError("LD correlations must lie between -1 and 1")
+
+    return subset
