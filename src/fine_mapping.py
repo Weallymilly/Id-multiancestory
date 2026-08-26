@@ -1,4 +1,8 @@
 import math
+import os
+import tempfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 import numpy as np
 
@@ -133,6 +137,277 @@ def find_inconsistent_perfect_ld_variants(
         excluded.add(first if first_af_error > second_af_error else second)
 
     return np.array(sorted(excluded), dtype=np.int64)
+
+
+def prepare_multisusie_inputs(
+    harmonized: Mapping[str, np.ndarray],
+    *,
+    sample_size_scenario: str = "median",
+    var_y: Sequence[float] = (1.0, 1.0),
+) -> dict[str, object]:
+    """Build aligned EAS/EUR inputs for a MultiSuSiE summary-statistic fit.
+
+    The same deterministic perfect-proxy QC used for the ancestry-specific
+    pilots is applied to both populations, and the union of exclusions is
+    removed from every vector and LD matrix.
+    """
+    required = {
+        "positions",
+        "panel_ref",
+        "panel_alt",
+        "beta_eas",
+        "beta_eur",
+        "se_eas",
+        "se_eur",
+        "z_eas",
+        "z_eur",
+        "n_eas",
+        "n_eur",
+        "gwas_af_eas",
+        "gwas_af_eur",
+        "panel_af_eas",
+        "panel_af_eur",
+        "ld_eas",
+        "ld_eur",
+    }
+    missing = sorted(required.difference(harmonized.keys()))
+    if missing:
+        raise ValueError(f"Harmonized archive is missing fields: {missing}")
+    if sample_size_scenario not in {"q1", "median", "q3"}:
+        raise ValueError("sample_size_scenario must be q1, median, or q3")
+
+    var_y_array = np.asarray(var_y, dtype=float)
+    if var_y_array.shape != (2,) or not np.isfinite(var_y_array).all():
+        raise ValueError("var_y must contain two finite values in EAS, EUR order")
+    if np.any(var_y_array <= 0):
+        raise ValueError("var_y values must be positive")
+
+    positions = np.asarray(harmonized["positions"])
+    if positions.ndim != 1 or positions.size == 0:
+        raise ValueError("positions must be a non-empty one-dimensional array")
+    variant_count = len(positions)
+
+    exclusions = []
+    for population in ("eas", "eur"):
+        beta = np.asarray(harmonized[f"beta_{population}"], dtype=float)
+        se = np.asarray(harmonized[f"se_{population}"], dtype=float)
+        z = np.asarray(harmonized[f"z_{population}"], dtype=float)
+        sample_sizes = np.asarray(harmonized[f"n_{population}"], dtype=float)
+        ld = np.asarray(harmonized[f"ld_{population}"], dtype=float)
+
+        for name, values in {
+            "beta": beta,
+            "se": se,
+            "z": z,
+            "sample sizes": sample_sizes,
+        }.items():
+            if values.shape != (variant_count,):
+                raise ValueError(
+                    f"{population.upper()} {name} must align with positions"
+                )
+            if not np.isfinite(values).all():
+                raise ValueError(
+                    f"{population.upper()} {name} must contain finite values"
+                )
+        if np.any(se <= 0):
+            raise ValueError(f"{population.upper()} standard errors must be positive")
+        if not np.allclose(beta / se, z, rtol=1e-6, atol=1e-8):
+            raise ValueError(
+                f"{population.upper()} beta / standard error does not match z-score"
+            )
+
+        validate_susie_inputs(z, ld, int(np.median(sample_sizes)))
+        exclusions.append(
+            find_inconsistent_perfect_ld_variants(
+                z,
+                ld,
+                sample_sizes,
+                harmonized[f"gwas_af_{population}"],
+                harmonized[f"panel_af_{population}"],
+            )
+        )
+
+    excluded_indices = np.unique(np.concatenate(exclusions))
+    keep = np.ones(variant_count, dtype=bool)
+    keep[excluded_indices] = False
+    input_indices = np.flatnonzero(keep)
+    if input_indices.size == 0:
+        raise ValueError("Perfect-proxy QC excluded every variant")
+
+    b_list = []
+    s_list = []
+    R_list = []
+    population_sizes = []
+    for population in ("eas", "eur"):
+        b_list.append(
+            np.asarray(harmonized[f"beta_{population}"], dtype=float)[keep].copy()
+        )
+        s_list.append(
+            np.asarray(harmonized[f"se_{population}"], dtype=float)[keep].copy()
+        )
+        ld = np.asarray(harmonized[f"ld_{population}"], dtype=float)
+        R_list.append(ld[np.ix_(input_indices, input_indices)].copy())
+        scenarios = sample_size_scenarios(
+            np.asarray(harmonized[f"n_{population}"], dtype=float)[keep]
+        )
+        population_sizes.append(scenarios[sample_size_scenario])
+
+    return {
+        "b_list": b_list,
+        "s_list": s_list,
+        "R_list": R_list,
+        "varY_list": var_y_array.tolist(),
+        "population_sizes": population_sizes,
+        "positions": positions[keep].copy(),
+        "panel_ref": np.asarray(harmonized["panel_ref"])[keep].copy(),
+        "panel_alt": np.asarray(harmonized["panel_alt"])[keep].copy(),
+        "input_indices": input_indices,
+        "excluded_indices": excluded_indices,
+        "excluded_positions": positions[excluded_indices].copy(),
+        "sample_size_scenario": sample_size_scenario,
+    }
+
+
+def run_multisusie_rss(
+    *,
+    R_list: Sequence[np.ndarray],
+    population_sizes: Sequence[int],
+    b_list: Sequence[np.ndarray],
+    s_list: Sequence[np.ndarray],
+    varY_list: Sequence[float],
+    L: int = 1,
+    rho: float = 0.75,
+    coverage: float = 0.95,
+    min_abs_corr: float = 0.0,
+    max_iter: int = 100,
+) -> dict[str, np.ndarray]:
+    """Run MultiSuSiE without allowing the package to mutate caller inputs."""
+    if len(R_list) != 2 or len(b_list) != 2 or len(s_list) != 2:
+        raise ValueError("MultiSuSiE inputs must contain EAS and EUR populations")
+    if len(population_sizes) != 2 or len(varY_list) != 2:
+        raise ValueError("Population sizes and varY must be in EAS, EUR order")
+    if not isinstance(L, int) or L <= 0:
+        raise ValueError("L must be a positive integer")
+    if not 0 <= rho <= 1:
+        raise ValueError("rho must lie between zero and one")
+    if not 0 < coverage < 1:
+        raise ValueError("coverage must lie between zero and one")
+    if not 0 <= min_abs_corr <= 1:
+        raise ValueError("min_abs_corr must lie between zero and one")
+    if not isinstance(max_iter, int) or max_iter <= 0:
+        raise ValueError("max_iter must be a positive integer")
+
+    copied_R = []
+    copied_b = []
+    copied_s = []
+    variant_count = None
+    for R, b, s, n in zip(R_list, b_list, s_list, population_sizes):
+        if not isinstance(n, (int, np.integer)) or n <= 1:
+            raise ValueError("Population sizes must be integers greater than one")
+        b = np.asarray(b, dtype=float)
+        s = np.asarray(s, dtype=float)
+        R = np.asarray(R, dtype=float)
+        if variant_count is None:
+            variant_count = len(b)
+        if b.shape != (variant_count,) or s.shape != (variant_count,):
+            raise ValueError("Effect and standard-error vectors must align")
+        if np.any(s <= 0) or not np.isfinite(b).all() or not np.isfinite(s).all():
+            raise ValueError("Effects must be finite and standard errors positive")
+        validate_susie_inputs(b / s, R, int(n))
+        copied_b.append(b.copy())
+        copied_s.append(s.copy())
+        copied_R.append(R.copy())
+
+    var_y = np.asarray(varY_list, dtype=float)
+    if var_y.shape != (2,) or not np.isfinite(var_y).all() or np.any(var_y <= 0):
+        raise ValueError("varY_list must contain two finite positive values")
+
+    cache_dir = Path(tempfile.gettempdir()) / "multisusie-numba-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("NUMBA_CACHE_DIR", str(cache_dir))
+    import numba
+
+    if not numba.config.CACHE_DIR:
+        numba.config.CACHE_DIR = str(cache_dir)
+    from MultiSuSiE import multisusie_rss
+
+    fit = multisusie_rss(
+        R_list=copied_R,
+        population_sizes=list(population_sizes),
+        b_list=copied_b,
+        s_list=copied_s,
+        varY_list=var_y.tolist(),
+        rho=rho,
+        L=L,
+        coverage=coverage,
+        min_abs_corr=min_abs_corr,
+        max_iter=max_iter,
+        estimate_residual_variance=True,
+        estimate_prior_variance=True,
+        float_type=np.float64,
+        low_memory_mode=False,
+        single_population_mac_thresh=20,
+        verbose=False,
+    )
+
+    pip = np.asarray(fit.pip, dtype=float)
+    alpha = np.asarray(fit.alpha, dtype=float)
+    if pip.shape != (variant_count,) or not np.isfinite(pip).all():
+        raise ValueError("MultiSuSiE returned invalid PIPs")
+    if np.any(pip < -1e-7) or np.any(pip > 1 + 1e-7):
+        raise ValueError("MultiSuSiE returned PIPs outside zero and one")
+    if alpha.shape != (L, variant_count) or not np.isfinite(alpha).all():
+        raise ValueError("MultiSuSiE returned an invalid alpha matrix")
+
+    all_sets, purity, claimed_coverage, include_mask = fit.sets
+    include_mask = np.asarray(include_mask, dtype=bool)
+    if include_mask.shape != (L,) or len(all_sets) != L:
+        raise ValueError("MultiSuSiE returned invalid credible-set metadata")
+    included_components = np.flatnonzero(include_mask)
+    cs_membership = np.zeros((len(included_components), variant_count), dtype=bool)
+    for row, component in enumerate(included_components):
+        members = np.asarray(all_sets[component], dtype=np.int64)
+        if np.any(members < 0) or np.any(members >= variant_count):
+            raise ValueError("MultiSuSiE returned an out-of-range credible-set index")
+        cs_membership[row, members] = True
+
+    if purity is None:
+        included_purity = np.empty(0, dtype=float)
+        included_coverage = np.empty(0, dtype=float)
+    else:
+        included_purity = np.asarray(purity, dtype=float)[include_mask]
+        included_coverage = np.asarray(claimed_coverage, dtype=float)[include_mask]
+        if not np.isfinite(included_purity).all() or not np.isfinite(
+            included_coverage
+        ).all():
+            raise ValueError("MultiSuSiE returned non-finite credible-set metadata")
+
+    return {
+        "population_sizes": np.asarray(population_sizes, dtype=np.int64),
+        "varY_list": var_y,
+        "rho": np.array(rho, dtype=float),
+        "L": np.array(L, dtype=np.int64),
+        "coverage": np.array(coverage, dtype=float),
+        "min_abs_corr": np.array(min_abs_corr, dtype=float),
+        "max_iter": np.array(max_iter, dtype=np.int64),
+        "estimate_residual_variance": np.array(True),
+        "estimate_prior_variance": np.array(True),
+        "float_type": np.array("float64"),
+        "single_population_mac_thresh": np.array(20.0),
+        "converged": np.array(bool(fit.converged)),
+        "niter": np.array(int(fit.niter), dtype=np.int64),
+        "pip": pip,
+        "alpha": alpha,
+        "coef": np.asarray(fit.coef, dtype=float),
+        "coef_sd": np.asarray(fit.coef_sd, dtype=float),
+        "prior_variance": np.asarray(fit.V, dtype=float),
+        "residual_variance": np.asarray(fit.sigma2, dtype=float),
+        "elbo": np.asarray(fit.elbo, dtype=float),
+        "credible_set_membership": cs_membership,
+        "credible_set_component": included_components,
+        "credible_set_purity": included_purity,
+        "credible_set_coverage": included_coverage,
+    }
 
 
 def credible_set_overlap(
