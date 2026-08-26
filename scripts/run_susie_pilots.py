@@ -31,6 +31,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--max-iter", type=int, default=1000)
     parser.add_argument(
+        "--effects",
+        type=int,
+        default=10,
+        help="Maximum number of SuSiE single effects (L).",
+    )
+    parser.add_argument(
         "--unfiltered",
         action="store_true",
         help="Disable perfect-proxy QC to reproduce the original 440-variant pilots.",
@@ -68,6 +74,8 @@ def main() -> None:
     keep[excluded_indices] = False
     input_indices = np.flatnonzero(keep)
     analysis_label = "unfiltered440" if args.unfiltered else f"qc{keep.sum()}"
+    if args.effects != 10:
+        analysis_label += f"_L{args.effects}"
 
     print(
         f"Analysis set: {int(keep.sum())} variants; "
@@ -83,6 +91,7 @@ def main() -> None:
                 archive[f"z_{population}"][keep],
                 archive[f"ld_{population}"][np.ix_(input_indices, input_indices)],
                 n,
+                L=args.effects,
                 max_iter=args.max_iter,
             )
             result["population"] = np.array(population)
@@ -105,6 +114,7 @@ def main() -> None:
             cs_sizes = result["credible_set_membership"].sum(axis=1).tolist()
             print(
                 f"{population.upper()} {scenario}: n={n}, "
+                f"L={args.effects}, "
                 f"converged={converged}, iterations={int(result['niter'])}, "
                 f"consistency_s={float(result['consistency_s']):.3f}, "
                 f"credible_set_sizes={cs_sizes}"

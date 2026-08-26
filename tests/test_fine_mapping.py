@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from src.fine_mapping import (
+    credible_set_overlap,
     find_inconsistent_perfect_ld_variants,
     sample_size_scenarios,
     validate_susie_inputs,
@@ -88,3 +89,23 @@ def test_perfect_proxy_qc_rejects_ambiguous_inconsistent_pairs():
             gwas_af=np.array([0.10, 0.11]),
             panel_af=np.array([0.20, 0.20]),
         )
+
+
+def test_credible_set_overlap_tracks_unavailable_published_variants():
+    result = credible_set_overlap(
+        published_positions=np.array([100, 200, 999]),
+        fit_positions=np.array([100, 200, 300]),
+        credible_set_membership=np.array(
+            [
+                [False, True, True],
+                [False, False, True],
+            ]
+        ),
+    )
+
+    assert result["published_total"] == 3
+    assert result["published_available"] == 2
+    assert result["published_in_local_cs"] == 1
+    np.testing.assert_array_equal(result["unavailable_positions"], [999])
+    np.testing.assert_array_equal(result["overlap_positions"], [200])
+    np.testing.assert_array_equal(result["local_cs_positions"], [200, 300])

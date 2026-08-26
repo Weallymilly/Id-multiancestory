@@ -135,6 +135,42 @@ def find_inconsistent_perfect_ld_variants(
     return np.array(sorted(excluded), dtype=np.int64)
 
 
+def credible_set_overlap(
+    published_positions: np.ndarray,
+    fit_positions: np.ndarray,
+    credible_set_membership: np.ndarray,
+) -> dict[str, np.ndarray | int]:
+    """Summarize overlap between published and locally fitted credible sets."""
+    published_positions = np.asarray(published_positions, dtype=np.int64)
+    fit_positions = np.asarray(fit_positions, dtype=np.int64)
+    credible_set_membership = np.asarray(credible_set_membership, dtype=bool)
+
+    if published_positions.ndim != 1 or fit_positions.ndim != 1:
+        raise ValueError("Published and fitted positions must be one-dimensional")
+    if credible_set_membership.ndim != 2 or credible_set_membership.shape[1] != len(
+        fit_positions
+    ):
+        raise ValueError("Credible-set membership must align with fitted positions")
+    if len(np.unique(published_positions)) != len(published_positions):
+        raise ValueError("Published positions must be unique")
+    if len(np.unique(fit_positions)) != len(fit_positions):
+        raise ValueError("Fitted positions must be unique")
+
+    available = np.isin(published_positions, fit_positions)
+    local_cs_positions = fit_positions[credible_set_membership.any(axis=0)]
+    overlap = np.intersect1d(published_positions, local_cs_positions)
+
+    return {
+        "published_total": len(published_positions),
+        "published_available": int(available.sum()),
+        "published_in_local_cs": len(overlap),
+        "available_positions": published_positions[available],
+        "unavailable_positions": published_positions[~available],
+        "overlap_positions": overlap,
+        "local_cs_positions": local_cs_positions,
+    }
+
+
 def run_susie_rss(
     z: np.ndarray,
     ld: np.ndarray,
