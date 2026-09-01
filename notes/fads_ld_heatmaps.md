@@ -1,4 +1,14 @@
 # Heatmaps of LD matrices comparing EAS and EUR ancestries at the FADS locus
+**Date:** Sept 1, 2026
+
+1. The 1/n calculation only shows that simple sample-size bias is too small to explain the long-range gap; it does not eliminate other panel or population-composition effects.
+2. The 331 discordant pairs are a potential mechanism for different fine-mapping resolution; this does not guarantee shrinkage.
+3. The 2,602 shared-strong pairs are pair counts and therefore cannot define a credible-set-size ceiling.
+4. Founder effect hypothesis is untested by this study.
+5. The downstream result was EAS/EUR/combined = 43/7/7, with combined identical to EUR. This may be because of the much larger size of EUR compared to EAS.
+
+---
+# Pre-fix Analysis
 **Date:** August 12, 2026
 
 ## Main Points

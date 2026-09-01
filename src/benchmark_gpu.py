@@ -72,21 +72,4 @@ if __name__ == "__main__":
 
     plt.savefig("figs/fig3_gpu_decomposed_v2.png", dpi=300, bbox_inches='tight')
 
-    y_cols = ['transfer_in_time', 'compute_time', 'transfer_out_time']
-    df_percent = df_gpu[y_cols].div(df_gpu["total_time"], axis=0) * 100
-
-    df_percent.index = df_gpu["n_variants"]
-
-    ax = df_percent.plot(
-        y= y_cols,
-        kind='bar',
-        stacked=True,
-        ylabel="Percentage of total time",
-        title="Stacked Contributions to Total"
-    )
-
-    #The figure produced, Fig4, may have bars not summing to 100% due to rounding errors in the percentage calculations. That is because of the grouby step taking the minimum of each time component, which can lead to slight discrepancies when calculating percentages.
-
-    plt.savefig("figs/fig4_gpu_dec_stacked_v2.png", dpi=300, bbox_inches='tight')
-
     df_gpu.to_csv("results/gpu_decomposed_v2.csv")

@@ -1,0 +1,4 @@
+model,credible_set_size,maximum_pip,top_position_b38,iterations,published_variants_total,published_variants_available,available_published_variants_in_cs,pip_correlation_with_combined,cs_overlap_with_combined,cs_identical_to_combined,cs_size_ratio_to_combined
+EAS,43,0.16517495873191268,61814184,2,5,4,4,0.1180635060392035,7,False,6.142857142857143
+EUR,7,0.2582354672640528,61803311,2,5,4,4,0.9712041566831473,7,True,1.0
+EAS + EUR,7,0.29789094101633884,61820833,7,5,4,4,1.0,7,True,1.0

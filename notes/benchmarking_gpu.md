@@ -1,5 +1,13 @@
 # Benchmarking Results for GPU
-**Date:** July 29, 2026
+**Date:** Aug 31, 2026
+
+1. The pre-fix implementation used .cpu() to transfer back into pageable CPU memory. That observed 5-8 GB/s of transfer speed over the PCIe, not saturating the full PCIe bandwidth of the GPU. The the new implementation (shown currently) creates an empty tensor, allowing transfer into a pinned memory. Pre-allocating the memory improved the PCIe transfer times to the maximum bandwidth of around 24-26 GB/s through the 20k window size, but at 30k it reached only around 16.2 GB/s. Furthermore, the LD calculation was changed in the new implementation, featuring an in-place divide instead of two separate steps: this removed the previously shown spike at 30k variants (in a preliminary run), supporting existence of memory allocation pressure at large window sizes - the fragmentation hypothesis mentioned below. The final measured result still has the transfer_out stage taking 2.1-3.5x more time than the GPU compute stage across the window sizes.
+2. Figure 4 was removed due to the redundancy of its existence. Figure 3 and gpu_optimized_decomposition.csv are the final artifacts.
+3. The new run did NOT include a 40k window size due to memory overload without any chunking mechanisms.
+
+---
+# Pre-fix Results
+**Date:** July 29, 2026 (pre-fix)
 
 ## Results and Discussion
 I ran the timing benchmark for the GPU implementation on larger variant windows then for the CPU, numpy, and naive approaches. Namely, as seen in benchmark_gpu.py, window sizes of [5000, 8000, 10000, 15000, 20000, 30000, 40000] - still at 600 samples. Figure 2 shows a smooth increase from 5000 to 20000 variants, then a sharp spike in runtime from 20000 to 30000 variants: elapsed time rose from 0.038s to 0.370s. Figure 2 is created without the .cpu() transfer_out step; Figures 3 and 4 are created with the transfer_out step in place. Figures 3 and 4 are aimed to show the discrepancy in transfer_in and transfer_out times in relation to the compute time. 

@@ -238,8 +238,11 @@ data/processed/
 data/raw/
 data/gwas/
 
-#Resuts
-results/
+# Results (large/intermediate outputs stay local; selected launch tables are tracked)
+results/*
+!results/all_vs_gpu.csv
+!results/public/
+!results/public/**
 
 #Notebooks
 *.ipynb
